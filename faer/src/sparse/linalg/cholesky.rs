@@ -2014,11 +2014,28 @@ pub mod supernodal {
 			assert!(rhs.nrows() == n);
 			let mut x = rhs;
 			let k = x.ncols();
+			let fast = k == 1 && const { T::IS_REAL } && super::small_rhs_fast_path();
 			for s in 0..symbolic.n_supernodes() {
 				let s = self.supernode(s);
 				let size = s.matrix.ncols();
 				let Ls = s.matrix;
 				let (Ls_top, Ls_bot) = Ls.split_at_row(size);
+				if fast && size <= super::SMALL_SUPERNODE_MAX {
+					// Forward substitution on the diagonal block, then the update of the rows
+					// below it, column by column (real values: no conjugation).
+					let start = s.start();
+					for j in 0..size {
+						let xj = &x[(start + j, 0)] * &Ls_top[(j, j)].recip();
+						for i in j + 1..size {
+							x[(start + i, 0)] -= &Ls_top[(i, j)] * &xj;
+						}
+						for (idx, i) in s.pattern().iter().enumerate() {
+							x[(i.zx(), 0)] -= &Ls_bot[(idx, j)] * &xj;
+						}
+						x[(start + j, 0)] = xj;
+					}
+					continue;
+				}
 				let mut x_top = x.rb_mut().subrows_mut(s.start(), size);
 				linalg::triangular_solve::solve_lower_triangular_in_place_with_conj(Ls_top, conj, x_top.rb_mut(), par);
 				let (mut tmp, _) = unsafe {
@@ -2064,11 +2081,27 @@ pub mod supernodal {
 			assert!(rhs.nrows() == n);
 			let mut x = rhs;
 			let k = x.ncols();
+			let fast = k == 1 && const { T::IS_REAL } && super::small_rhs_fast_path();
 			for s in (0..symbolic.n_supernodes()).rev() {
 				let s = self.supernode(s);
 				let size = s.matrix.ncols();
 				let Ls = s.matrix;
 				let (Ls_top, Ls_bot) = Ls.split_at_row(size);
+				if fast && size <= super::SMALL_SUPERNODE_MAX {
+					// x_top -= Ls_bot^T x[pattern], then back substitution with Ls_top^T.
+					let start = s.start();
+					for j in (0..size).rev() {
+						let mut acc = x[(start + j, 0)].copy();
+						for (idx, i) in s.pattern().iter().enumerate() {
+							acc -= &Ls_bot[(idx, j)] * &x[(i.zx(), 0)];
+						}
+						for i in j + 1..size {
+							acc -= &Ls_top[(i, j)] * &x[(start + i, 0)];
+						}
+						x[(start + j, 0)] = &acc * &Ls_top[(j, j)].recip();
+					}
+					continue;
+				}
 				let (mut tmp, _) = unsafe {
 					temp_mat_uninit::<T, _, _>(s.pattern().len(), k, stack)
 				};
@@ -3791,6 +3824,50 @@ pub struct SymbolicCholesky<I: Index> {
 	perm_inv: Option<alloc::vec::Vec<I>>,
 	A_nnz: usize,
 }
+
+static SMALL_RHS_FAST_PATH: core::sync::atomic::AtomicBool =
+	core::sync::atomic::AtomicBool::new(false);
+
+/// CLB fork (`clb/fast-unsteady`): largest supernode the one-right-hand-side fast path handles.
+pub const SMALL_SUPERNODE_MAX: usize = 16;
+
+/// CLB fork: enables the scalar path of the supernodal $LL^H$ triangular solves for one
+/// right-hand side, real values and supernodes of at most [`SMALL_SUPERNODE_MAX`] columns.
+/// Off by default: it avoids the dense triangular-solve and matmul dispatch per supernode, but
+/// it does not reproduce their summation order, so results may differ in the last bits.
+pub fn set_small_rhs_fast_path(on: bool) {
+	SMALL_RHS_FAST_PATH.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// CLB fork: whether the small right-hand-side fast path is on.
+pub fn small_rhs_fast_path() -> bool {
+	SMALL_RHS_FAST_PATH.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// CLB fork (`clb/fast-unsteady`): the permuted, factorization-side structure of one fixed
+/// input pattern, and the position of each of its values in the input value array.
+///
+/// [`SymbolicCholesky::factorize_numeric_llt`] permutes the input matrix (two passes over
+/// its entries) on every call. A plan does that structural work once, so a repeated numeric
+/// factorization of the same pattern only gathers the values. The factorization receives the
+/// same structure and the same values as `factorize_numeric_llt` would build, so the factor is
+/// bitwise identical. Real scalar types only.
+#[derive(Debug, Clone)]
+pub struct LltNumericPlan<I: Index> {
+	n: usize,
+	col_ptr: alloc::vec::Vec<I>,
+	row_idx: alloc::vec::Vec<I>,
+	gather: alloc::vec::Vec<I>,
+	input_len: usize,
+}
+
+impl<I: Index> LltNumericPlan<I> {
+	/// the number of input values the plan expects
+	#[inline]
+	pub fn input_len(&self) -> usize {
+		self.input_len
+	}
+}
 impl<I: Index> SymbolicCholesky<I> {
 	/// returns the number of rows of the matrix
 	#[inline]
@@ -4009,6 +4086,172 @@ impl<I: Index> SymbolicCholesky<I> {
 				supernodal::factorize_supernodal_numeric_llt(
 					L_values,
 					A.as_dyn().into_const(),
+					regularization,
+					this,
+					par,
+					stack,
+					params,
+				)?;
+			},
+		}
+		Ok(LltRef::<'out, I, T>::new(self, L_values))
+	}
+
+	/// CLB fork: builds the [`LltNumericPlan`] of the input pattern `A` (given on `side`, as
+	/// for [`Self::factorize_numeric_llt`]).
+	///
+	/// # panics
+	/// panics if `A` has explicit column counts, its dimension differs from the symbolic
+	/// factorization, or it has more than $2^{53}$ stored entries
+	#[track_caller]
+	pub fn llt_numeric_plan(
+		&self,
+		A: SymbolicSparseColMatRef<'_, I>,
+		side: Side,
+	) -> LltNumericPlan<I> {
+		let n = A.nrows();
+		assert!(all(A.ncols() == n, self.nrows() == n));
+		assert!(A.col_nnz().is_none());
+		let input_len = A.row_idx().len();
+		assert!(input_len < (1usize << 53));
+		let out_side = match &self.raw {
+			SymbolicCholeskyRaw::Simplicial(_) => Side::Upper,
+			SymbolicCholeskyRaw::Supernodal(_) => Side::Lower,
+		};
+		let identity = self.perm().is_none() && side == out_side;
+		if identity {
+			return LltNumericPlan {
+				n,
+				col_ptr: A.col_ptr().to_vec(),
+				row_idx: A.row_idx().to_vec(),
+				gather: (0..input_len).map(I::truncate).collect(),
+				input_len,
+			};
+		}
+		// Run the very routine `factorize_numeric_llt` runs, on values that are the entries'
+		// own positions (exact in f64), and read the structure and positions back.
+		let index_values: alloc::vec::Vec<f64> =
+			(0..input_len).map(|k| k as f64).collect();
+		let A_val = SparseColMatRef::new(A, &index_values);
+		let mut new_values = alloc::vec![0.0f64; self.A_nnz.max(input_len)];
+		let mut col_ptr = alloc::vec![I::truncate(0); n + 1];
+		let mut row_idx = alloc::vec![I::truncate(0); self.A_nnz.max(input_len)];
+		let mut mem = dyn_stack::MemBuffer::new(StackReq::any_of(&[
+			permute_self_adjoint_scratch::<I>(n),
+			transpose_scratch::<I>(n, n),
+		]));
+		let stack = dyn_stack::MemStack::new(&mut mem);
+		match self.perm() {
+			Some(perm) => {
+				permute_self_adjoint_to_unsorted(
+					&mut new_values,
+					&mut col_ptr,
+					&mut row_idx,
+					A_val,
+					perm,
+					side,
+					out_side,
+					stack,
+				);
+			},
+			None => {
+				adjoint(&mut new_values, &mut col_ptr, &mut row_idx, A_val, stack);
+			},
+		}
+		let nnz = col_ptr[n].zx();
+		row_idx.truncate(nnz);
+		let gather = new_values[..nnz]
+			.iter()
+			.map(|&v| I::truncate(v as usize))
+			.collect();
+		LltNumericPlan {
+			n,
+			col_ptr,
+			row_idx,
+			gather,
+			input_len,
+		}
+	}
+
+	/// CLB fork: workspace for [`Self::factorize_numeric_llt_with_plan`]
+	#[inline]
+	pub fn factorize_numeric_llt_with_plan_scratch<T: ComplexField>(
+		&self,
+		par: Par,
+		params: Spec<LltParams, T>,
+	) -> StackReq {
+		let factor_scratch = match &self.raw {
+			SymbolicCholeskyRaw::Simplicial(_) => {
+				simplicial::factorize_simplicial_numeric_llt_scratch::<I, T>(
+					self.nrows(),
+				)
+			},
+			SymbolicCholeskyRaw::Supernodal(this) => {
+				supernodal::factorize_supernodal_numeric_llt_scratch::<I, T>(
+					this, par, params,
+				)
+			},
+		};
+		StackReq::all_of(&[temp_mat_scratch::<T>(self.A_nnz, 1), factor_scratch])
+	}
+
+	/// CLB fork: [`Self::factorize_numeric_llt`] of the matrix whose values are `A_values`
+	/// on the pattern of `plan`. Bitwise identical to `factorize_numeric_llt` on that matrix.
+	///
+	/// # panics
+	/// panics if `T` is not real or `A_values` does not match the plan
+	#[track_caller]
+	pub fn factorize_numeric_llt_with_plan<'out, T: ComplexField>(
+		&'out self,
+		L_values: &'out mut [T],
+		A_values: &[T],
+		plan: &LltNumericPlan<I>,
+		regularization: LltRegularization<T::Real>,
+		par: Par,
+		stack: &mut MemStack,
+		params: Spec<LltParams, T>,
+	) -> Result<LltRef<'out, I, T>, LltError> {
+		let is_real = const { T::IS_REAL };
+		assert!(is_real);
+		assert!(all(A_values.len() == plan.input_len, plan.n == self.nrows()));
+		let nnz = plan.gather.len();
+		let (mut new_values, stack) =
+			unsafe { temp_mat_uninit::<T, _, _>(nnz, 1, stack) };
+		let new_values = new_values
+			.as_mat_mut()
+			.col_mut(0)
+			.try_as_col_major_mut()
+			.unwrap()
+			.as_slice_mut();
+		for (dst, &k) in core::iter::zip(new_values.iter_mut(), &plan.gather) {
+			*dst = A_values[k.zx()].copy();
+		}
+		let A = unsafe {
+			SparseColMatRef::new(
+				SymbolicSparseColMatRef::new_unchecked(
+					plan.n,
+					plan.n,
+					&plan.col_ptr,
+					None,
+					&plan.row_idx,
+				),
+				&*new_values,
+			)
+		};
+		match &self.raw {
+			SymbolicCholeskyRaw::Simplicial(this) => {
+				simplicial::factorize_simplicial_numeric_llt(
+					L_values,
+					A,
+					regularization,
+					this,
+					stack,
+				)?;
+			},
+			SymbolicCholeskyRaw::Supernodal(this) => {
+				supernodal::factorize_supernodal_numeric_llt(
+					L_values,
+					A,
 					regularization,
 					this,
 					par,
