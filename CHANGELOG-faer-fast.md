@@ -15,7 +15,7 @@ When upstream releases a new version, the fork changes are rebased onto it. The 
 follows has fork revision 1 on the new base, for example 0.24.501 for upstream 0.24.5 or 0.25.1
 for upstream 0.25.0.
 
-## 0.24.401 (unreleased)
+## 0.24.401 (2026-12-03)
 
 Upstream base: faer 0.24.4.
 
