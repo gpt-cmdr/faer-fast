@@ -6,7 +6,7 @@ authors = [
   "sarah quiñones <sarah@veganb.tw>",
   "William M. Katzenmeyer",
 ]
-description = "Maintained fork of the faer linear algebra library with sparse refactorization speedups; import it as `faer`"
+description = "Maintained fork of the faer linear algebra library with a reusable plan for sparse LLT refactorization on a fixed pattern; import it as `faer`"
 readme = "../README.md"
 repository = "https://github.com/gpt-cmdr/faer-fast"
 license = "MIT"

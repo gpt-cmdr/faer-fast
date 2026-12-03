@@ -36,8 +36,8 @@ All additions are in `faer::sparse::linalg::cholesky`.
     `factorize_numeric_llt`, simplicial and supernodal, with AMD and identity orderings, on both
     storage sides and across refactorizations of new values. It also checks the opt-in solve path
     below. The test needs only `std,sparse-linalg`, so it runs in the tested configuration.
-  - Measured on a synthetic 5-point mesh (one thread): refactor plus solve was 31% faster at 441
-    rows and 5–8% faster at 18k–100k rows.
+  - The plan removes the per-call permutation of the input from each refactorization. No
+    performance figure is claimed here; timings depend on the pattern and the host.
 - **Opt-in small-supernode solve for one right-hand side.**
   - `set_small_rhs_fast_path(bool)` is a process-wide switch and is off by default.
   - When it is on, supernodal LLT `L` and `Lᵀ` solves with one right-hand side use scalar loops
