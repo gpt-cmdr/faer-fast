@@ -1,0 +1,167 @@
+name: ci
+
+# faer-fast CI. Every job runs on CLB self-hosted runners; there is no GitHub-hosted job.
+# Pull requests from forks do not run; a maintainer re-runs them from a branch in this
+# repository.
+#
+# Tested configuration: `--locked`, without the `rayon` and `nightly` features. The shipped
+# feature set is `std,sparse-linalg` (default-features = false), as used downstream.
+# Not gated: rustfmt (upstream's rustfmt.toml needs nightly rustfmt) and clippy (upstream code
+# trips deny-by-default lints in current clippy). Upstream's own unit tests need `rayon` to
+# compile, so they run only in the opt-in `upstream-suite` job.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      upstream_suite:
+        description: Also run upstream faer's own unit tests (needs the rayon feature, test-only)
+        type: boolean
+        default: false
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The toolchain used for the downstream qualification builds.
+  RUST_TOOLCHAIN: "1.99.1"
+  # faer's minimum supported Rust version (faer/Cargo.toml rust-version).
+  RUST_MSRV: "1.84.0"
+  SHIPPED_FEATURES: "--no-default-features --features std,sparse-linalg"
+  # Upstream's default features without rayon.
+  DEFAULT_NO_RAYON: "--no-default-features --features std,sparse-linalg,rand,npy"
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / test
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: [self-hosted, Linux, X64, clb-ci-linux]
+          - os: windows
+            runner: [self-hosted, Windows, X64, clb-ci-windows]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      # The CLB Windows image has rustup but no proxies; put the toolchain's cargo first on PATH.
+      - name: Put the toolchain's cargo on PATH
+        run: |
+          cargo_exe="$(rustup which cargo)"
+          cargo_exe="${cargo_exe//\\//}"
+          echo "${cargo_exe%/*}" >> "$GITHUB_PATH"
+
+      - name: Toolchain versions
+        run: |
+          rustc --version --verbose
+          cargo --version
+
+      - name: Shipped feature set builds (release)
+        run: cargo build --locked --release -p faer-fast $SHIPPED_FEATURES
+
+      - name: Shipped feature set has no rayon
+        run: |
+          if cargo tree --locked -p faer-fast $SHIPPED_FEATURES -e normal --prefix none | grep -E '^(rayon|spindle) '; then
+            echo "rayon is in the shipped dependency tree" >&2
+            exit 1
+          fi
+
+      - name: faer-fast tests (shipped feature set)
+        run: cargo test --locked --release -p faer-fast $SHIPPED_FEATURES --test faer_fast_llt_plan
+
+      - name: Default features without rayon build
+        run: cargo build --locked --release -p faer-fast --lib $DEFAULT_NO_RAYON
+
+  msrv:
+    name: linux / msrv
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUST_MSRV" --profile minimal
+      # The committed lock follows the downstream qualification lock, which has some
+      # dependencies newer than the MSRV (generativity 1.2 needs Rust 1.85). Re-resolve with
+      # Cargo's MSRV-aware fallback, as a consumer on the MSRV would, then check.
+      - name: cargo check at the MSRV (MSRV-compatible resolution)
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          cargo "+$RUST_MSRV" update
+          cargo "+$RUST_MSRV" check -p faer-fast $SHIPPED_FEATURES
+
+  package:
+    name: linux / package
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Fork notices are in sync
+        run: |
+          cmp LICENSE faer/LICENSE
+          cmp NOTICE.md faer/NOTICE.md
+          grep -q "sarah quiñones" LICENSE
+          grep -q "William M. Katzenmeyer" LICENSE
+
+      - name: Version matches the changelog
+        run: |
+          version="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="faer-fast"))')"
+          echo "faer-fast $version"
+          grep -q "^## $version" CHANGELOG-faer-fast.md
+
+      # Builds the packaged crate the way crates.io consumers get it (faer-traits from crates.io).
+      - name: cargo package
+        run: |
+          cargo package --locked -p faer-fast
+          cargo package --locked -p faer-fast --list > package-files.txt
+          for f in LICENSE NOTICE.md README.md COPYING.EIGEN.MPL2 COPYING.LAPACK.BSD COPYING.SUITE_SPARSE.AMD.BSD COPYING.SUITE_SPARSE.COLAMD.BSD Cargo.lock; do
+            grep -qx "$f" package-files.txt || { echo "missing from the crate: $f" >&2; exit 1; }
+          done
+
+      - name: cargo publish --dry-run
+        run: cargo publish --locked --dry-run -p faer-fast
+
+  # Upstream faer's unit tests call `Par::rayon`, so they compile only with the `rayon` feature.
+  # This job is a regression check of upstream code under our lockfile. It is opt-in and is not
+  # part of the tested (rayon-free) configuration.
+  upstream-suite:
+    name: linux / upstream unit tests (rayon, opt-in)
+    if: github.event_name == 'workflow_dispatch' && inputs.upstream_suite
+    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Upstream unit tests (upstream default features)
+        run: cargo test --locked -p faer-fast --lib

@@ -1,11 +1,13 @@
 [workspace]
+# faer-fast publishes only the `faer` directory (package `faer-fast`). The other upstream
+# crates are kept unmodified for rebasing and are not built or published from this tree.
 members = [
-  "faer-traits",
   "faer",
-  "faer-macros",
-  "faer-ffi",
 ]
 exclude = [
+  "faer-traits",
+  "faer-macros",
+  "faer-ffi",
   "faer-no-std-test",
   "eigen-bench-setup"
 ]

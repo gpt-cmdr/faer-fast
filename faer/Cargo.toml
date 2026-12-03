@@ -1,14 +1,32 @@
 [package]
-name = "faer"
-version = "0.24.4"
+name = "faer-fast"
+version = "0.24.401"
 edition = "2021"
-authors = ["sarah quiñones <sarah@veganb.tw>"]
-description = "linear algebra library"
+authors = [
+  "sarah quiñones <sarah@veganb.tw>",
+  "William M. Katzenmeyer",
+]
+description = "Maintained fork of the faer linear algebra library with sparse refactorization speedups; import it as `faer`"
 readme = "../README.md"
-repository = "https://codeberg.org/sarah-quinones/faer"
+repository = "https://github.com/gpt-cmdr/faer-fast"
 license = "MIT"
-keywords = ["math", "linear-algebra"]
+keywords = ["math", "linear-algebra", "sparse", "cholesky", "faer"]
+categories = ["mathematics", "science"]
 rust-version = "1.84.0"
+
+# The library keeps upstream's crate name, so code written for faer compiles unchanged and the
+# fork's own tests and doctests keep their `faer::` paths. Depend on it as
+# `faer = { package = "faer-fast", version = "..." }`.
+[lib]
+name = "faer"
+
+# Upstream base of this release; see CHANGELOG-faer-fast.md for the version scheme.
+[package.metadata.faer-fast]
+upstream-crate = "faer"
+upstream-version = "0.24.4"
+upstream-tag = "faer-v0.24.4"
+upstream-commit = "0539947ffb757a739d7e703a7d2fa0c792a909c1"
+upstream-repository = "https://codeberg.org/sarah-quinones/faer"
 
 [dependencies]
 bytemuck = "1.24.0"
@@ -29,7 +47,9 @@ dyn-stack = { version = "0.13.2", default-features = false, features = ["core-er
 pulp = { version = "0.22.2", default-features = false, features = ["x86-v3"] }
 equator = { version = "0.6.0" }
 
-faer-traits = { path = "../faer-traits", version = "0.24.0", default-features = false }
+# Unmodified upstream faer-traits from crates.io: the same release that upstream faer 0.24.4
+# resolves to. It is not built from this tree (see CHANGELOG-faer-fast.md).
+faer-traits = { version = "0.24.0", default-features = false }
 
 gemm = { version = "0.19.0", default-features = false }
 nano-gemm = { version = "0.2.2", default-features = false }
@@ -92,11 +112,15 @@ flate2 = "1.1.5"
 tar = "0.4.44"
 simba = "0.9.1"
 approx = "0.5.1"
-openssl-sys = { version = "0.9.114", features = ["vendored"] }
 
 serde = { version = "1.0.228", default-features = false, features = ["derive"] }
 serde_json = "1.0.145"
 serde_test = "1.0.177"
+
+# faer-fast: vendored OpenSSL only where curl uses OpenSSL. On Windows curl uses schannel, and
+# building OpenSSL from source there needs a full Perl (Git for Windows' Perl is not enough).
+[target.'cfg(unix)'.dev-dependencies]
+openssl-sys = { version = "0.9.114", features = ["vendored"] }
 
 [target.'cfg(eigen)'.dev-dependencies]
 eigen-bench-setup = { path = "../eigen-bench-setup" }
