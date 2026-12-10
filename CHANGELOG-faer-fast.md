@@ -15,6 +15,25 @@ When upstream releases a new version, the fork changes are rebased onto it. The 
 follows has fork revision 1 on the new base, for example 0.24.501 for upstream 0.24.5 or 0.25.1
 for upstream 0.25.0.
 
+## Unreleased
+
+### Fixed
+
+- **An `LltNumericPlan` is now checked against the symbolic analysis that uses it.**
+  `factorize_numeric_llt_with_plan` checked only the number of values and the dimension. A plan
+  built by another analysis of the same size (another ordering, another pattern, or the other
+  factorization kind) could return `Ok` with a factor that does not solve the system, report a
+  non-positive pivot for a positive definite matrix, or panic inside a numeric kernel.
+  - The call now panics before writing the factor unless the analysis has the same structural
+    fingerprint as the one that built the plan: factorization kind, analysed entry count,
+    permutation and factor structure. Repeating an identical analysis gives the same fingerprint,
+    so such a plan is still accepted.
+  - The fingerprint is computed once in `factorize_symbolic_cholesky`, in one pass over the
+    permutation and factor structure. Each refactorization compares one `u64`. There is no public
+    API change, and factors are unchanged.
+  - Still the caller's responsibility, as for `factorize_numeric_llt`: the pattern given to
+    `llt_numeric_plan` must be covered by the analysed pattern.
+
 ## 0.24.401 (2026-12-03)
 
 Upstream base: faer 0.24.4.

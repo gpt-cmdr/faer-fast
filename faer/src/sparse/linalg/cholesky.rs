@@ -3823,6 +3823,49 @@ pub struct SymbolicCholesky<I: Index> {
 	perm_fwd: Option<alloc::vec::Vec<I>>,
 	perm_inv: Option<alloc::vec::Vec<I>>,
 	A_nnz: usize,
+	/// CLB fork: [`symbolic_fingerprint`] of this analysis
+	fingerprint: u64,
+}
+
+/// CLB fork: digest of the parts of a symbolic analysis that an [`LltNumericPlan`] and its
+/// factorization rely on: the factorization kind, the analysed entry count, the permutation and
+/// the structure of the factor.
+///
+/// It is a function of that content only, so repeating an analysis gives the same digest. It is
+/// computed once per analysis and guards against accidental mismatches, not crafted collisions.
+fn symbolic_fingerprint<I: Index>(
+	raw: &SymbolicCholeskyRaw<I>,
+	perm_fwd: Option<&[I]>,
+	A_nnz: usize,
+) -> u64 {
+	// A bijection of `h` for fixed `x` and of `x` for fixed `h`.
+	fn word(h: u64, x: usize) -> u64 {
+		let h = (h ^ x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+		h ^ (h >> 32)
+	}
+	fn slice<I: Index>(h: u64, s: &[I]) -> u64 {
+		s.iter().fold(word(h, s.len()), |h, i| word(h, i.zx()))
+	}
+
+	let mut h = word(0, A_nnz);
+	h = word(h, perm_fwd.is_some() as usize);
+	h = slice(h, perm_fwd.unwrap_or(&[]));
+	match raw {
+		SymbolicCholeskyRaw::Simplicial(this) => {
+			h = word(h, 0);
+			h = word(h, this.nrows());
+			h = slice(h, this.col_ptr());
+			slice(h, this.row_idx())
+		},
+		SymbolicCholeskyRaw::Supernodal(this) => {
+			h = word(h, 1);
+			h = word(h, this.nrows());
+			h = slice(h, &this.supernode_begin);
+			h = slice(h, &this.col_ptr_for_row_idx);
+			h = slice(h, &this.col_ptr_for_val);
+			slice(h, &this.row_idx)
+		},
+	}
 }
 
 static SMALL_RHS_FAST_PATH: core::sync::atomic::AtomicBool =
@@ -3852,6 +3895,10 @@ pub fn small_rhs_fast_path() -> bool {
 /// factorization of the same pattern only gathers the values. The factorization receives the
 /// same structure and the same values as `factorize_numeric_llt` would build, so the factor is
 /// bitwise identical. Real scalar types only.
+///
+/// A plan belongs to the analysis that built it: the permutation and the triangle it gathers
+/// into depend on that analysis. [`SymbolicCholesky::factorize_numeric_llt_with_plan`] accepts
+/// it only with that [`SymbolicCholesky`], or with another one of identical structure.
 #[derive(Debug, Clone)]
 pub struct LltNumericPlan<I: Index> {
 	n: usize,
@@ -3859,6 +3906,8 @@ pub struct LltNumericPlan<I: Index> {
 	row_idx: alloc::vec::Vec<I>,
 	gather: alloc::vec::Vec<I>,
 	input_len: usize,
+	/// fingerprint of the analysis that built the plan
+	fingerprint: u64,
 }
 
 impl<I: Index> LltNumericPlan<I> {
@@ -4126,6 +4175,7 @@ impl<I: Index> SymbolicCholesky<I> {
 				row_idx: A.row_idx().to_vec(),
 				gather: (0..input_len).map(I::truncate).collect(),
 				input_len,
+				fingerprint: self.fingerprint,
 			};
 		}
 		// Run the very routine `factorize_numeric_llt` runs, on values that are the entries'
@@ -4170,6 +4220,7 @@ impl<I: Index> SymbolicCholesky<I> {
 			row_idx,
 			gather,
 			input_len,
+			fingerprint: self.fingerprint,
 		}
 	}
 
@@ -4199,7 +4250,9 @@ impl<I: Index> SymbolicCholesky<I> {
 	/// on the pattern of `plan`. Bitwise identical to `factorize_numeric_llt` on that matrix.
 	///
 	/// # panics
-	/// panics if `T` is not real or `A_values` does not match the plan
+	/// panics if `T` is not real, `A_values` does not match the plan, or the plan was built by a
+	/// symbolic analysis whose structure differs from this one. These are checked before
+	/// `L_values` is written.
 	#[track_caller]
 	pub fn factorize_numeric_llt_with_plan<'out, T: ComplexField>(
 		&'out self,
@@ -4214,6 +4267,10 @@ impl<I: Index> SymbolicCholesky<I> {
 		let is_real = const { T::IS_REAL };
 		assert!(is_real);
 		assert!(all(A_values.len() == plan.input_len, plan.n == self.nrows()));
+		assert!(
+			plan.fingerprint == self.fingerprint,
+			"LltNumericPlan was built by a different symbolic Cholesky analysis"
+		);
 		let nnz = plan.gather.len();
 		let (mut new_values, stack) =
 			unsafe { temp_mat_uninit::<T, _, _>(nnz, 1, stack) };
@@ -4987,11 +5044,13 @@ pub fn factorize_symbolic_cholesky<I: Index>(
 			)?,
 		)
 	};
+	let fingerprint = symbolic_fingerprint(&raw, perm_fwd.as_deref(), A_nnz);
 	Ok(SymbolicCholesky {
 		raw,
 		perm_fwd,
 		perm_inv,
 		A_nnz,
+		fingerprint,
 	})
 }
 #[cfg(test)]

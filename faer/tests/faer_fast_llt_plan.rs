@@ -11,9 +11,9 @@ use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::factor::LltRegularization;
 use faer::sparse::linalg::SupernodalThreshold;
 use faer::sparse::linalg::cholesky::{
-	CholeskySymbolicParams, SymbolicCholesky, SymbolicCholeskyRaw,
-	SymmetricOrdering, factorize_symbolic_cholesky, set_small_rhs_fast_path,
-	small_rhs_fast_path,
+	CholeskySymbolicParams, LltNumericPlan, SymbolicCholesky,
+	SymbolicCholeskyRaw, SymmetricOrdering, factorize_symbolic_cholesky,
+	set_small_rhs_fast_path, small_rhs_fast_path,
 };
 use faer::sparse::{SparseColMat, SparseColMatRef, Triplet};
 use faer::{Conj, Mat, Par, Side};
@@ -114,7 +114,7 @@ fn factor_direct(
 fn factor_plan(
 	sym: &SymbolicCholesky<usize>,
 	values: &[f64],
-	plan: &faer::sparse::linalg::cholesky::LltNumericPlan<usize>,
+	plan: &LltNumericPlan<usize>,
 ) -> Vec<f64> {
 	let mut L = vec![0.0; sym.len_val()];
 	let mut mem =
@@ -274,9 +274,296 @@ fn check_small_rhs_fast_path() {
 	assert_eq!(mat_bits(&x_off), mat_bits(&solve(&sym, &L, &b)));
 }
 
-// One test function: `set_small_rhs_fast_path` is process-wide, so the checks run in sequence.
+/// `diag(mass) + L_w` on an `nx` by `ny` grid, lower storage, `u32` indices: the matrix of a
+/// semi-implicit (Casulli-type) free-surface step. Some faces are dry (`w = 0`, kept in the
+/// pattern) and some cells have no storage (`mass = 0`). Between Newton iterates `it` only the
+/// diagonal mass changes.
+fn casulli_matrix(nx: usize, ny: usize, it: usize) -> SparseColMat<u32, f64> {
+	let n = nx * ny;
+	let mut diag: Vec<f64> = (0..n)
+		.map(|k| match k % 5 {
+			0 => 0.0,
+			r => (r * (it + 1) + k % 3) as f64 * 0.37,
+		})
+		.collect();
+	// Cell 1 always has storage, so the connected grid stays positive definite.
+	diag[1] += 1.0;
+	let mut trip = Vec::new();
+	for j in 0..ny {
+		for i in 0..nx {
+			let a = i + nx * j;
+			for (ii, jj) in [(i + 1, j), (i, j + 1)] {
+				if ii < nx && jj < ny {
+					let b = ii + nx * jj;
+					// Dry faces only between rows, so every row stays connected.
+					let w = if jj != j && i > 0 && (a % 7) == 3 {
+						0.0
+					} else {
+						1.0 + (a % 11) as f64 * 0.1
+					};
+					diag[a] += w;
+					diag[b] += w;
+					trip.push(Triplet::new(b as u32, a as u32, -w));
+				}
+			}
+		}
+	}
+	for (k, d) in diag.into_iter().enumerate() {
+		trip.push(Triplet::new(k as u32, k as u32, d));
+	}
+	SparseColMat::try_new_from_triplets(n, n, &trip).unwrap()
+}
+
+/// One plan, reused over successive diagonal-mass updates with a caller-supplied ordering and
+/// `u32` indices, gives bitwise the factor of a fresh analysis and factorization. The plan is
+/// also accepted by that fresh analysis, because its structure is identical.
+fn check_plan_reuse_across_mass_updates() {
+	let (nx, ny) = (23usize, 17usize);
+	let n = nx * ny;
+	// A caller-supplied ordering: odd-numbered cells first, then even-numbered.
+	let fwd: Vec<u32> = (0..n)
+		.skip(1)
+		.step_by(2)
+		.chain((0..n).step_by(2))
+		.map(|i| i as u32)
+		.collect();
+	let mut inv = vec![0u32; n];
+	for (new, &old) in fwd.iter().enumerate() {
+		inv[old as usize] = new as u32;
+	}
+	let analyse = |A: &SparseColMat<u32, f64>, threshold| {
+		factorize_symbolic_cholesky(
+			A.symbolic(),
+			Side::Lower,
+			SymmetricOrdering::Custom(faer::perm::PermRef::new_checked(
+				&fwd, &inv, n,
+			)),
+			CholeskySymbolicParams {
+				supernodal_flop_ratio_threshold: threshold,
+				..Default::default()
+			},
+		)
+		.unwrap()
+	};
+	let factor = |sym: &SymbolicCholesky<u32>,
+	              values: &[f64],
+	              plan: &LltNumericPlan<u32>| {
+		let mut L = vec![0.0; sym.len_val()];
+		let mut mem = MemBuffer::new(
+			sym.factorize_numeric_llt_with_plan_scratch::<f64>(
+				Par::Seq,
+				Default::default(),
+			),
+		);
+		sym.factorize_numeric_llt_with_plan(
+			&mut L,
+			values,
+			plan,
+			LltRegularization::default(),
+			Par::Seq,
+			MemStack::new(&mut mem),
+			Default::default(),
+		)
+		.unwrap();
+		L
+	};
+
+	for threshold in [
+		SupernodalThreshold::FORCE_SIMPLICIAL,
+		SupernodalThreshold::FORCE_SUPERNODAL,
+	] {
+		let A0 = casulli_matrix(nx, ny, 0);
+		let sym = analyse(&A0, threshold);
+		let plan = sym.llt_numeric_plan(A0.symbolic(), Side::Lower);
+		let mut previous = Vec::new();
+		for it in 0..4 {
+			let A = casulli_matrix(nx, ny, it);
+			assert_eq!(
+				A.symbolic().row_idx(),
+				A0.symbolic().row_idx(),
+				"pattern changed"
+			);
+			let fresh = analyse(&A, threshold);
+			let mut L_fresh = vec![0.0; fresh.len_val()];
+			let mut mem = MemBuffer::new(
+				fresh.factorize_numeric_llt_scratch::<f64>(
+					Par::Seq,
+					Default::default(),
+				),
+			);
+			fresh
+				.factorize_numeric_llt(
+					&mut L_fresh,
+					A.as_ref(),
+					Side::Lower,
+					LltRegularization::default(),
+					Par::Seq,
+					MemStack::new(&mut mem),
+					Default::default(),
+				)
+				.unwrap();
+			assert_eq!(bits(&L_fresh), bits(&factor(&sym, A.val(), &plan)));
+			assert_eq!(bits(&L_fresh), bits(&factor(&fresh, A.val(), &plan)));
+			assert_ne!(bits(&L_fresh), previous, "mass update had no effect");
+			previous = bits(&L_fresh);
+		}
+	}
+}
+
+/// Asks `use_sym` to factorize with a plan built by `plan_sym`, and checks that it panics with
+/// `expected` before writing to the factor.
+fn assert_plan_rejected(
+	what: &str,
+	plan_sym: &SymbolicCholesky<usize>,
+	A: &SparseColMat<usize, f64>,
+	side: Side,
+	use_sym: &SymbolicCholesky<usize>,
+	expected: &str,
+) {
+	let plan = plan_sym.llt_numeric_plan(A.symbolic(), side);
+	let mut L = vec![-1.5; use_sym.len_val()];
+	let mut mem = MemBuffer::new(
+		use_sym.factorize_numeric_llt_with_plan_scratch::<f64>(
+			Par::Seq,
+			Default::default(),
+		),
+	);
+	let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let _ = use_sym.factorize_numeric_llt_with_plan(
+			&mut L,
+			A.val(),
+			&plan,
+			LltRegularization::default(),
+			Par::Seq,
+			MemStack::new(&mut mem),
+			Default::default(),
+		);
+	}))
+	.expect_err(what);
+	let message = panic
+		.downcast_ref::<String>()
+		.map(String::as_str)
+		.or_else(|| panic.downcast_ref::<&str>().copied())
+		.unwrap_or("");
+	assert!(message.contains(expected), "{what}: {message}");
+	assert!(L.iter().all(|&v| v == -1.5), "{what}: factor was written");
+}
+
+/// A plan is accepted only by an analysis with the structure of the one that built it.
+#[test]
+fn faer_fast_llt_plan_rejects_other_analysis() {
+	const GUARD: &str = "different symbolic Cholesky analysis";
+	let side = Side::Lower;
+	let A = grid_spd(20, 30, side, 0);
+	let n = A.nrows();
+	// Same dimension and number of entries, different pattern.
+	let B = grid_spd(30, 20, side, 0);
+	assert_eq!(A.val().len(), B.val().len());
+	assert_ne!(A.symbolic().row_idx(), B.symbolic().row_idx());
+	let C = grid_spd(25, 30, side, 0);
+	let reversed: Vec<usize> = (0..n).rev().collect();
+	let reversed = faer::perm::PermRef::new_checked(&reversed, &reversed, n);
+
+	let simplicial = SupernodalThreshold::FORCE_SIMPLICIAL;
+	let supernodal = SupernodalThreshold::FORCE_SUPERNODAL;
+	for threshold in [simplicial, supernodal] {
+		let amd = |A: &SparseColMat<usize, f64>| {
+			symbolic(A.as_ref(), side, SymmetricOrdering::Amd, threshold)
+		};
+		let sym_A = amd(&A);
+		let sym_custom = symbolic(
+			A.as_ref(),
+			side,
+			SymmetricOrdering::Custom(reversed),
+			threshold,
+		);
+		assert_plan_rejected(
+			"AMD plan, other ordering",
+			&sym_A,
+			&A,
+			side,
+			&sym_custom,
+			GUARD,
+		);
+		assert_plan_rejected(
+			"other-ordering plan, AMD",
+			&sym_custom,
+			&A,
+			side,
+			&sym_A,
+			GUARD,
+		);
+		assert_plan_rejected(
+			"other pattern",
+			&sym_A,
+			&A,
+			side,
+			&amd(&B),
+			GUARD,
+		);
+		// The dimension check that was already there.
+		assert_plan_rejected(
+			"other dimension",
+			&sym_A,
+			&A,
+			side,
+			&amd(&C),
+			"plan.n == self.nrows()",
+		);
+
+		// Without a permutation only the factor structure tells the two analyses apart.
+		// (Upstream's identity analysis reads the input as the upper triangle.)
+		let (U, V) = (
+			grid_spd(20, 30, Side::Upper, 0),
+			grid_spd(30, 20, Side::Upper, 0),
+		);
+		let identity = |A: &SparseColMat<usize, f64>| {
+			symbolic(
+				A.as_ref(),
+				Side::Upper,
+				SymmetricOrdering::Identity,
+				threshold,
+			)
+		};
+		assert_plan_rejected(
+			"identity ordering, other pattern",
+			&identity(&U),
+			&U,
+			Side::Upper,
+			&identity(&V),
+			GUARD,
+		);
+	}
+
+	// Same matrix and ordering, other factorization kind. Without the guard both directions
+	// return `Ok` with a factor that does not solve the system.
+	let amd = |threshold| {
+		symbolic(A.as_ref(), side, SymmetricOrdering::Amd, threshold)
+	};
+	let (sym_simplicial, sym_supernodal) = (amd(simplicial), amd(supernodal));
+	assert_plan_rejected(
+		"simplicial plan, supernodal analysis",
+		&sym_simplicial,
+		&A,
+		side,
+		&sym_supernodal,
+		GUARD,
+	);
+	assert_plan_rejected(
+		"supernodal plan, simplicial analysis",
+		&sym_supernodal,
+		&A,
+		side,
+		&sym_simplicial,
+		GUARD,
+	);
+}
+
+// The checks that solve share one test function: `set_small_rhs_fast_path` is process-wide, so
+// they run in sequence.
 #[test]
 fn faer_fast_llt_plan_and_small_rhs() {
 	check_plan_bitwise();
+	check_plan_reuse_across_mass_updates();
 	check_small_rhs_fast_path();
 }
