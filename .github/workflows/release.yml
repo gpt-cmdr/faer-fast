@@ -1,7 +1,7 @@
 name: release
 
 # faer-fast release. Runs on tag pushes `v<version>` (for example v0.24.401) and on manual
-# dispatch, never on pull requests. Every job runs on CLB self-hosted runners.
+# dispatch, never on pull requests. Every job runs on a standard GitHub-hosted runner.
 #
 # 1. version: the tag equals the faer-fast version and the changelog has an entry for it.
 # 2. qualified: the full CI workflow (Linux and Windows tests, MSRV, package, publish dry run).
@@ -28,7 +28,7 @@ env:
 
 jobs:
   version:
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain
@@ -54,7 +54,7 @@ jobs:
   github-release:
     if: ${{ !inputs.publish_existing }}
     needs: [version, qualified]
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
@@ -69,7 +69,7 @@ jobs:
           mkdir -p dist
           cp target/package/faer-fast-*.crate dist/
           cd dist && sha256sum *.crate > SHA256SUMS && cat SHA256SUMS
-      # The CLB Linux runner has no gh CLI, so the release is created through the REST API.
+      # Created through the REST API, so the job does not depend on the gh CLI.
       - name: Create the GitHub Release and attach the crate
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -99,7 +99,7 @@ jobs:
   crates:
     if: ${{ always() && vars.PUBLISH_CRATES == 'true' && needs.version.result == 'success' && (needs.github-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_existing)) }}
     needs: [version, github-release]
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ubuntu-latest
     environment: crates-io
     steps:
       - uses: actions/checkout@v4
