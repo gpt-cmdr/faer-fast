@@ -1,8 +1,8 @@
 name: ci
 
-# faer-fast CI. Every job runs on CLB self-hosted runners; there is no GitHub-hosted job.
-# Pull requests from forks do not run; a maintainer re-runs them from a branch in this
-# repository.
+# faer-fast CI. Every job runs on a standard GitHub-hosted runner, which is free for this
+# public repository. Pull requests from forks do not run; a maintainer re-runs them from a
+# branch in this repository.
 #
 # Tested configuration: `--locked`, without the `rayon` and `nightly` features. The shipped
 # feature set is `std,sparse-linalg` (default-features = false), as used downstream.
@@ -50,9 +50,9 @@ jobs:
       matrix:
         include:
           - os: linux
-            runner: [self-hosted, Linux, X64, clb-ci-linux]
+            runner: ubuntu-latest
           - os: windows
-            runner: [self-hosted, Windows, X64, clb-ci-windows]
+            runner: windows-latest
     defaults:
       run:
         shell: bash
@@ -64,12 +64,9 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
 
-      # The CLB Windows image has rustup but no proxies; put the toolchain's cargo first on PATH.
-      - name: Put the toolchain's cargo on PATH
-        run: |
-          cargo_exe="$(rustup which cargo)"
-          cargo_exe="${cargo_exe//\\//}"
-          echo "${cargo_exe%/*}" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: "false"
 
       - name: Toolchain versions
         run: |
@@ -95,12 +92,15 @@ jobs:
   msrv:
     name: linux / msrv
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain
         run: rustup toolchain install "$RUST_MSRV" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: "false"
       # The committed lock follows the downstream qualification lock, which has some
       # dependencies newer than the MSRV (generativity 1.2 needs Rust 1.85). Re-resolve with
       # Cargo's MSRV-aware fallback, as a consumer on the MSRV would, then check.
@@ -114,7 +114,7 @@ jobs:
   package:
     name: linux / package
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -123,6 +123,10 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: "false"
 
       - name: Fork notices are in sync
         run: |
@@ -155,7 +159,7 @@ jobs:
   upstream-suite:
     name: linux / upstream unit tests (rayon, opt-in)
     if: github.event_name == 'workflow_dispatch' && inputs.upstream_suite
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -163,5 +167,8 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: "false"
       - name: Upstream unit tests (upstream default features)
         run: cargo test --locked -p faer-fast --lib
